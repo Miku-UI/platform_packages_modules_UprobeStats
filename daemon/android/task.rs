@@ -1,51 +1,155 @@
 //! Core functions for managing the execution of uprobestats tasks.
 //! Functions should be called in the order documented.
+use crate::bpf_map::generic_argument_configs::GenericArgumentConfigsBpfMap;
+use crate::bpf_map::nfc_transceive::NfcTransceiveTidToUidBpfMap;
 use crate::{
-    atom::{bpf_program_path_to_enum, write_internal_error},
     bpf_handler::poll_registry,
-    bpf_map::binder_transaction::BinderInterfaceMapAccessor,
+    bpf_map::{
+        BpfMapAccessor, binder_transaction::BinderInterfaceBpfMap,
+        binder_transaction::GenericInstrumentationV2BinderInterfaceBpfMap,
+    },
     is_user_build,
     offsets::OffsetResolverImpl,
     process::ProcessResolverImpl,
 };
-use anyhow::{anyhow, bail, Result};
-use binder::LazyServiceGuard;
-use log::{debug, error, info, trace};
-use statslog_uprobestats::{uprobe_stats_bpf_attached, uprobe_stats_internal_error::ErrorType};
-use std::{
-    collections::{HashMap, HashSet},
-    os::fd::{AsRawFd, OwnedFd},
-    sync::MutexGuard,
-    thread,
+use anyhow::{Result, bail};
+use std::ffi::c_ulong;
+use std::sync::Arc;
+use uprobestats_android_statsd::CodegenAtomWriter;
+use uprobestats_bpf::{
+    BpfUprobeLink, UpdateMapElemFlags, bpf_perf_event_open, bpf_perf_event_open_link,
+    bpf_ring_buffer_discard,
 };
-use uprobestats_bpf::{bpf_perf_event_open, bpf_ring_buffer_discard, UpdateMapElemFlags};
-use uprobestats_core::config_resolver::{
-    self, ConfigError, InterfaceConfig, ResolvedProbe, ResolvedTask,
-};
-use uprobestats_core::error::{ReportedToStatsd, UprobeStatsError};
+use uprobestats_core::atom::{AtomWriter, InternalErrorBuilder, UprobeStatsInternalErrorType};
+use uprobestats_core::bpf_types::{BpfProgram, InternalBpfMap};
+use uprobestats_core::config_resolver::{self, ConfigError, ResolvedArgumentConfigs, ResolvedTask};
+use uprobestats_core::task::{TaskInterface, TaskManager};
 
-/// The global state for the uprobestats daemon process.
-/// - Some(ActiveState): tracks metadata when there are tasks currently running.
-/// - None: means there are no tasks currently running, and the service may be stopped.
-pub type GlobalState = Option<ActiveState>;
-/// The active state for the uprobestats daemon process.
-///
-/// This is only set when there are tasks currently running.
-pub struct ActiveState {
-    polled_bpf_maps: HashSet<String>,
-    _lazy_service_guard: LazyServiceGuard,
+/// Represents the underlying BPF map for binder filters.
+pub enum AndroidBinderFilterMap {
+    /// Pure binder transactions in Binder.c
+    V1(BpfMapAccessor<BinderInterfaceBpfMap>),
+    /// V2 Generic instrumentation binder transaction filters supporting
+    /// storing a UID in task storage for later lookup.
+    V2(BpfMapAccessor<GenericInstrumentationV2BinderInterfaceBpfMap>),
 }
 
-impl ActiveState {
-    /// Creates a new instance of ActiveState.
-    ///
-    /// Should only be called when there are no existing tasks running (as in, `GlobalState` is `None`)
-    pub fn new(polled_bpf_maps: HashSet<String>) -> Self {
-        ActiveState { polled_bpf_maps, _lazy_service_guard: LazyServiceGuard::new() }
+impl AndroidBinderFilterMap {
+    fn create(bpf_prog: BpfProgram) -> Result<Self> {
+        match bpf_prog {
+            BpfProgram::BinderExecTransactInternal => {
+                Ok(Self::V1(BpfMapAccessor::<BinderInterfaceBpfMap>::new()?))
+            }
+            BpfProgram::GenericInstrumentationV2BinderExecTransactInternal
+            | BpfProgram::GenericInstrumentationV2CallDetail => Ok(Self::V2(BpfMapAccessor::<
+                GenericInstrumentationV2BinderInterfaceBpfMap,
+            >::new()?)),
+            _ => bail!("Unsupported BPF program for binder filter map: {:?}", bpf_prog),
+        }
+    }
+
+    fn put(&self, interface: &str, method_ids: &[c_ulong]) -> Result<()> {
+        let k = interface.to_string();
+        let v = method_ids.to_vec();
+        match self {
+            Self::V1(a) => a.put(&k, &v, UpdateMapElemFlags::Insert),
+            Self::V2(a) => a.put(&k, &v, UpdateMapElemFlags::Insert),
+        }
     }
 }
 
-/// Step 1: performs the synchronous setup for a uprobestats task:
+struct AndroidTaskInterface;
+impl TaskInterface for AndroidTaskInterface {
+    type Fd = BpfUprobeLink;
+    type BinderFilterMap = AndroidBinderFilterMap;
+
+    fn attach_uprobe(
+        &mut self,
+        container_path: String,
+        method_offset: u32,
+        pid: i32,
+        bpf_prog_path: String,
+        cookie: u64,
+    ) -> Result<Self::Fd> {
+        let is_generic = uprobestats_flags_rust::generic_instrumentation();
+        log::debug!(
+            target: "uprobestats",
+            "JETS_DEBUG: attach_uprobe: container_path={}, method_offset={}, pid={}, bpf_prog_path={}, cookie={:#x}, generic_instrumentation={}",
+            container_path,
+            method_offset,
+            pid,
+            bpf_prog_path,
+            cookie,
+            is_generic
+        );
+        if is_generic {
+            bpf_perf_event_open_link(
+                container_path,
+                method_offset.try_into()?,
+                pid,
+                bpf_prog_path,
+                cookie,
+            )
+        } else {
+            let fd =
+                bpf_perf_event_open(container_path, method_offset.try_into()?, pid, bpf_prog_path)?;
+            Ok(BpfUprobeLink::new_legacy(fd))
+        }
+    }
+
+    fn discard_ring_buffer(&mut self, map_path: &str) -> Result<bool> {
+        bpf_ring_buffer_discard(map_path)
+    }
+
+    fn create_binder_filter_map(&mut self, bpf_prog: BpfProgram) -> Result<Self::BinderFilterMap> {
+        AndroidBinderFilterMap::create(bpf_prog)
+    }
+
+    fn add_binder_filter(
+        &mut self,
+        map: &Self::BinderFilterMap,
+        interface: &str,
+        method_ids: &[c_ulong],
+    ) -> Result<()> {
+        map.put(interface, method_ids)
+    }
+
+    fn drain_internal_map(&mut self, map: InternalBpfMap) -> Result<()> {
+        match map {
+            InternalBpfMap::BinderInterfaces => {
+                let accessor = BpfMapAccessor::<BinderInterfaceBpfMap>::new()?;
+                accessor.drain()?;
+            }
+            InternalBpfMap::GenericInstrumentationV2BinderInterfaces => {
+                let accessor =
+                    BpfMapAccessor::<GenericInstrumentationV2BinderInterfaceBpfMap>::new()?;
+                accessor.drain()?;
+            }
+            InternalBpfMap::NfcTransceiveTidToUid => {
+                let accessor = BpfMapAccessor::<NfcTransceiveTidToUidBpfMap>::new()?;
+                accessor.drain()?;
+            }
+            InternalBpfMap::GenericInstrumentationV2ArgumentConfigs => {
+                let accessor = BpfMapAccessor::<GenericArgumentConfigsBpfMap>::new()?;
+                accessor.drain()?;
+            }
+            _ => bail!("Unsupported internal map: {:?}", map),
+        }
+        Ok(())
+    }
+
+    fn write_generic_argument_configs(
+        &mut self,
+        method_id: u64,
+        configs: &ResolvedArgumentConfigs,
+    ) -> Result<()> {
+        let accessor = BpfMapAccessor::<GenericArgumentConfigsBpfMap>::new()?;
+        accessor.put(&method_id, configs, UpdateMapElemFlags::Upsert)?;
+        Ok(())
+    }
+}
+
+/// Performs the synchronous setup for a uprobestats task:
 /// - parses the configuration
 /// - checks guardrails
 /// - resolves the BPF probes to be attached
@@ -58,245 +162,49 @@ pub fn resolve_config(config_bytes: &[u8]) -> Result<ResolvedTask, ConfigError> 
         &ProcessResolverImpl {},
         &OffsetResolverImpl {},
     )
-}
-
-/// Step 2: checks for conflicts with other tasks, and updates the global state accordingly.
-///
-/// Once this step completes, step 4 (cleaning up the polled maps) *must* also complete.
-pub fn update_polled_bpf_maps(
-    state: &mut MutexGuard<GlobalState>,
-    task: &ResolvedTask,
-) -> Result<()> {
-    let new_maps: HashSet<String> = task.bpf_map_paths.iter().cloned().collect();
-
-    let polled_bpf_maps = match &mut **state {
-        None => {
-            **state = Some(ActiveState::new(new_maps));
-            return Ok(());
-        }
-        Some(ref mut active_state) => &mut active_state.polled_bpf_maps,
-    };
-
-    let conflicts: Vec<_> = new_maps.intersection(polled_bpf_maps).collect();
-    if !conflicts.is_empty() {
-        bail!("BPF maps already in use: {:?}", conflicts);
-    }
-
-    polled_bpf_maps.extend(new_maps);
-    Ok(())
-}
-
-/// Step 3: executes the blocking, long-running part of a task:
-/// - sets up the BPF map for binder transaction filters.
-/// - attaches the BPF probes
-/// - polls the BPF maps for the specified duration
-/// - drains the binder transaction filters map when done.
-///
-/// This step must not fail, as the following cleanup steps are always required.
-pub fn execute(task: &ResolvedTask) {
-    match setup_binder_transaction_filters(&task.resolved_probes) {
-        Ok(map) => {
-            if let Err(e) = attach_probes_and_poll_maps(task) {
-                if !e.is::<ReportedToStatsd>() && !e.is::<UprobeStatsError>() {
-                    write_internal_error(
-                        ErrorType::ErrorTypeTaskExecutionFailed,
-                        task.id,
-                        None,
-                        None,
-                        0,
-                    );
-                }
-                error!("task execution failed: {e:?}");
+    .inspect_err(|e| {
+        let (error_type, task_id, bpf_prog, bpf_map) = match e {
+            ConfigError::ProtoUnmarshal { .. } => {
+                (UprobeStatsInternalErrorType::ConfigProtoUnmarshalFailed, -1, None, None)
             }
-            cleanup_binder_transaction_filters(map, task.id);
-        }
-        Err(e) => {
-            write_internal_error(
-                ErrorType::ErrorTypeBinderFilterSetupFailed,
-                task.id,
-                None,
-                None,
-                0,
-            );
-            error!(
-                "Failed to setup binder transaction filters. Abandoning execution of task: {e:?}"
-            );
-        }
-    }
-}
-
-/// Step 3a: sets up the BPF map for binder transaction filters.
-///
-/// This function iterates through the resolved probes and, if any of them are for binder
-/// transactions, it creates and populates the necessary BPF map.
-///
-/// Once this step complete, step 3c (draining the filters) *must* also complete.
-fn setup_binder_transaction_filters(
-    probes: &[ResolvedProbe],
-) -> Result<Option<BinderInterfaceMapAccessor>> {
-    let mut maybe_binder_interface_bpf_map = None;
-    for probe in probes {
-        if !probe.binder_transaction_filters.is_empty() {
-            let binder_interface_bpf_map = if let Some(map) = &mut maybe_binder_interface_bpf_map {
-                map
-            } else {
-                maybe_binder_interface_bpf_map = Some(BinderInterfaceMapAccessor::new()?);
-                maybe_binder_interface_bpf_map.as_mut().unwrap()
-            };
-            write_binder_transaction_filter_to_binder_bpf_map(&probe.binder_transaction_filters, binder_interface_bpf_map)
-                .map_err(|e| {
-                    // unwrap here, as if we've failed to write to the map *and* failed to drain it,
-                    // something is horribly wrong.
-                    match binder_interface_bpf_map.drain() {
-                        Ok(()) => anyhow!("Failed to write binder transaction filter to bpf map: {}", e),
-                        Err(drain_err) => anyhow!("Failed to write *and* drain binder interface bpf map. write error: {}, drain error: {}", e, drain_err),
-                    }
-                })?;
-        }
-    }
-    Ok(maybe_binder_interface_bpf_map)
-}
-
-fn write_binder_transaction_filter_to_binder_bpf_map(
-    binder_transaction_filters: &HashMap<String, InterfaceConfig>,
-    binder_interface_bpf_map: &BinderInterfaceMapAccessor,
-) -> Result<()> {
-    for (interface_name, interface_config) in binder_transaction_filters {
-        let method_ids = interface_config.method_ids();
-        binder_interface_bpf_map.put(interface_name, &method_ids, UpdateMapElemFlags::Insert)?;
-        trace!("wrote {interface_name}:{:?} to binder interface bpf map", method_ids);
-    }
-    Ok(())
-}
-
-/// Step 3b: executes the blocking, long-running part of a task:
-/// - attaches the BPF probes
-/// - polls the BPF maps for the specified duration
-fn attach_probes_and_poll_maps(task: &ResolvedTask) -> Result<()> {
-    // Discard maps before attaching probes to ensure a clean slate.
-    for map_path in &task.bpf_map_paths {
-        if bpf_ring_buffer_discard(map_path)? {
-            info!("discarded stale values from map path {map_path}");
-        }
-    }
-
-    // keep the fds in scope so they don't get closed immediately. They will be closed when they
-    // go out of scope at the end of this function.
-    let _perf_event_fds: Vec<OwnedFd> = task
-        .resolved_probes
-        .iter()
-        .map(|probe| -> Result<OwnedFd> {
-            debug!(
-                "attaching bpf {} to {} at {}",
-                probe.bpf_program_path, &probe.offsets.container_path, &probe.offsets.method_offset
-            );
-            let fd = bpf_perf_event_open(
-                probe.offsets.container_path.clone(),
-                probe.offsets.method_offset.try_into()?,
-                task.resolved_process.pid,
-                probe.bpf_program_path.clone(),
-            )
-            .map_err(|e| {
-                error!(
-                    "Failed to open BPF perf event for map_path {}: {:?}",
-                    probe.bpf_program_path, e
-                );
-                write_internal_error(
-                    ErrorType::ErrorTypeBpfProgramAttachFailed,
-                    task.id,
-                    Some(&probe.bpf_program_path),
-                    None,
-                    0,
-                );
-                ReportedToStatsd(e)
-            })?;
-
-            if let Err(e) = uprobe_stats_bpf_attached::stats_write(
-                bpf_program_path_to_enum(&probe.bpf_program_path)?,
-                &probe.method_descriptor.fully_qualified_class_name,
-                &probe.method_descriptor.method_name,
-                &task.resolved_process.name,
-                task.id,
-            ) {
-                error!("Failed to write uprobe_stats_bpf_attached atom: {:?}", e);
+            ConfigError::ValidationFailed { task_id, .. } => {
+                (UprobeStatsInternalErrorType::ConfigValidationFailed, *task_id, None, None)
             }
-            trace!(
-                "successfully attached bpf {} to {} at {}. fd: {}",
-                probe.bpf_program_path,
-                &probe.offsets.container_path,
-                &probe.offsets.method_offset,
-                fd.as_raw_fd(),
-            );
-            Ok(fd)
-        })
-        .collect::<Result<Vec<OwnedFd>>>()?;
+            ConfigError::GuardrailDisallowed { task_id, .. } => {
+                (UprobeStatsInternalErrorType::ConfigGuardrailDisallowed, *task_id, None, None)
+            }
+            ConfigError::FlagDisabled { task_id, bpf_program, bpf_map, .. } => {
+                (UprobeStatsInternalErrorType::ConfigFlagDisabled, *task_id, *bpf_program, *bpf_map)
+            }
+            ConfigError::ProcessResolution { task_id, .. } => {
+                (UprobeStatsInternalErrorType::ConfigProcessResolutionFailed, *task_id, None, None)
+            }
+            ConfigError::OffsetResolution { task_id, bpf_program, .. } => (
+                UprobeStatsInternalErrorType::ConfigOffsetResolutionFailed,
+                *task_id,
+                *bpf_program,
+                None,
+            ),
+        };
 
-    let duration = task.duration;
-    let errors = thread::scope(|s| {
-        let mut handles = vec![];
-        for map_path in &task.bpf_map_paths {
-            let task_ref = &task;
-            handles.push(s.spawn(move || {
-                trace!("Spawned thread for map_path: {map_path}");
-                poll_registry(map_path, task_ref, duration)
-                    .map_err(|e| anyhow!("poll_registry error: {}", e))
-            }));
+        let mut builder = InternalErrorBuilder::new(error_type, task_id);
+        if let Some(prog) = bpf_prog {
+            builder = builder.with_bpf_program(prog);
         }
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().map_err(|p| anyhow!("Thread panic: {p:?}")).and_then(|r| r))
-            .filter_map(|r| r.err())
-            .collect::<Vec<_>>()
-    });
-
-    if !errors.is_empty() {
-        let msg = errors.into_iter().map(|e| e.to_string()).collect::<Vec<String>>().join(",");
-        bail!("At least one thread returned error: {}", msg);
-    }
-
-    trace!("done with task for maps: {:?}", task.bpf_map_paths);
-    Ok(())
+        if let Some(map) = bpf_map {
+            builder = builder.with_bpf_map(map);
+        }
+        CodegenAtomWriter::default().write(builder.build());
+    })
 }
 
-/// Step 3c: drains the binder transaction filters map.
-///
-/// This function iterates through the resolved probes and, if any of them are for binder
-/// transactions, it drains the necessary BPF map.
-///
-/// This step must not fail, as the following cleanup steps are always required.
-fn cleanup_binder_transaction_filters(
-    binder_interface_bpf_map: Option<BinderInterfaceMapAccessor>,
-    task_id: i64,
-) {
-    let Some(binder_interface_bpf_map) = binder_interface_bpf_map else {
-        return;
-    };
-    if let Err(e) = binder_interface_bpf_map.drain() {
-        write_internal_error(ErrorType::ErrorTypeBinderFilterCleanupFailed, task_id, None, None, 0);
-        error!("Failed to drain binder interface bpf map: {e:?}");
-    }
-}
-
-/// Step 4: cleans up the global state.
-/// - removes the BPF maps from the actively polled set
-/// - if no more maps are being polled, removes the active state entirely.
-///
-pub fn cleanup_polled_bpf_maps(state: &mut MutexGuard<GlobalState>, task: &ResolvedTask) {
-    let polled_bpf_maps = match &mut **state {
-        None => {
-            panic!("cleanup_active_maps called with no active state. This should never happen.");
-        }
-        Some(ref mut active_state) => &mut active_state.polled_bpf_maps,
-    };
-
-    for map_path in &task.bpf_map_paths {
-        polled_bpf_maps.remove(map_path);
-    }
-
-    trace!("remaining active maps: {:?}", polled_bpf_maps);
-
-    if polled_bpf_maps.is_empty() {
-        **state = None;
-    }
+/// Runs a task using the TaskManager.
+/// This handles conflict detection, lifecycle management, and execution.
+pub fn run(manager: &Arc<TaskManager>, task: ResolvedTask) -> Result<()> {
+    manager.run_task(
+        task,
+        &mut AndroidTaskInterface,
+        &mut CodegenAtomWriter::default(),
+        poll_registry,
+    )
 }

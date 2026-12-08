@@ -1,5 +1,4 @@
 //! UprobeStats library
-pub mod atom;
 pub mod bpf_handler;
 pub mod bpf_map;
 mod bridge_service;
@@ -21,7 +20,7 @@ pub fn is_user_build() -> bool {
 }
 
 // NDK function to get the current device API level
-extern "C" {
+unsafe extern "C" {
     fn android_get_device_api_level() -> c_int;
 }
 

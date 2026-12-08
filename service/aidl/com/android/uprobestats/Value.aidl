@@ -23,4 +23,7 @@ package com.android.uprobestats;
 union Value {
     String stringValue;
     int intValue;
+    long longValue;
+    boolean boolValue;
+    byte[] bytesValue;
 }

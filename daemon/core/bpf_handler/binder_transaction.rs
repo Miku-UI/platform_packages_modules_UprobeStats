@@ -1,16 +1,18 @@
 use crate::{
     atom::{AtomWriter, Field, FieldAnnotation, UnstructuredAtom, Value as AtomValue},
-    bpf_handler::{get_current_timestamp_millis, DynamicInstrumentationPayloadIds, Handler},
+    bpf_handler::{
+        Handler, dynamic_instrumentation_payload::DynamicInstrumentationPayload,
+        get_current_timestamp_millis,
+    },
+    bpf_types::{BpfMap, BpfProgram},
     bridge_service::UprobeStatsBridgeService,
     config_resolver::{AtomConfig, EventMode, ResolvedTask},
     string::bytes_as_nonempty_str,
 };
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use log::debug;
 use uprobestats_bpf_structs::BinderTransaction;
-use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::{
-    Entry::Entry, Event::Event, Value::Value,
-};
+use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::Event::Event;
 use uprobestats_proto::config::uprobestats_config::task::binder_transaction_filter::method_config::AtomFieldPosition;
 
 /// Handler for Binder transaction events.
@@ -20,16 +22,15 @@ pub struct BinderTransactionHandler<A, B> {
     bridge_service: B,
 }
 
-// SAFETY: `BinderTransaction` is a struct defined in the given `MAP_PATH`, and is guaranteed to match the
+// SAFETY: `BinderTransaction` is a struct defined in the given `MAP.path()`, and is guaranteed to match the
 // layout of the corresponding C struct.
 unsafe impl<A, B> Handler for BinderTransactionHandler<A, B>
 where
     A: AtomWriter<UnstructuredAtom>,
     B: UprobeStatsBridgeService,
 {
-    const MAP_PATH: &'static str = "/sys/fs/bpf/uprobestats/map_Binder_output_buf";
-    const PROG_PATH: Option<&'static str> =
-        Some("/sys/fs/bpf/uprobestats/prog_Binder_uprobe_exec_transact_internal");
+    const MAP: BpfMap = BpfMap::BinderOutputBuf;
+    const PROG: Option<BpfProgram> = Some(BpfProgram::BinderExecTransactInternal);
     type T = BinderTransaction;
     fn on_item(&mut self, task: &ResolvedTask, item: &BinderTransaction) -> Result<()> {
         let name = bytes_as_nonempty_str(&item.interface_descriptor)?;
@@ -111,7 +112,8 @@ where
                 AtomFieldPosition::UNKNOWN => bail!("Unknown atom field position"),
             })
             .collect::<Result<Vec<_>>>()?;
-        self.atom_writer.write(UnstructuredAtom { atom_id, fields })
+        self.atom_writer.write(UnstructuredAtom { atom_id, fields });
+        Ok(())
     }
 
     fn enqueue_event(
@@ -122,20 +124,15 @@ where
         code: i32,
         flush: bool,
     ) -> Result<()> {
+        let (payload_id, payload) = DynamicInstrumentationPayload::BinderTransaction {
+            interface_name: interface_name.to_string(),
+            code,
+        }
+        .into_wire_format();
+
         let service = self.bridge_service.get()?;
         service.enqueueEvent(
-            &Event {
-                uid,
-                timestampMs: timestamp_ms,
-                payloadId: DynamicInstrumentationPayloadIds::BinderTransaction as i32,
-                payload: vec![
-                    Entry {
-                        key: "INTERFACE_NAME".to_string(),
-                        value: Value::StringValue(interface_name.to_string()),
-                    },
-                    Entry { key: "CODE".to_string(), value: Value::IntValue(code) },
-                ],
-            },
+            &Event { uid, timestampMs: timestamp_ms, payloadId: payload_id, payload },
             flush,
         )?;
 
@@ -146,8 +143,10 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::bpf_handler::dynamic_instrumentation_payload::DynamicInstrumentationPayloadId;
     use crate::{
-        atom::{test::TestAtomWriter, UnstructuredAtom, Value},
+        atom::{UnstructuredAtom, Value, test::TestAtomWriter},
+        bpf_types::BpfProgram,
         bridge_service::test::TestUprobeStatsBridgeService,
         config_resolver::{
             EventMode, EventServiceConfig, ExecutableMethodFileOffsets, InterfaceConfig,
@@ -209,10 +208,13 @@ mod test {
                     container_offset: 0,
                     method_offset: 0,
                 },
-                bpf_program_path: "test_bpf".to_string(),
+                bpf_program: BpfProgram::BinderExecTransactInternal,
                 binder_transaction_filters,
+                aidl_method_mapping: None,
+                resolved_arguments: Vec::new(),
+                generic_delivery_config: None,
             }],
-            bpf_map_paths: HashSet::new(),
+            bpf_maps: HashSet::new(),
             statsd_logging_config: None,
         };
         (handler, task)
@@ -233,7 +235,7 @@ mod test {
                 if event.uid != TEST_CALLING_UID {
                     return false;
                 }
-                if event.payloadId != DynamicInstrumentationPayloadIds::BinderTransaction as i32 {
+                if event.payloadId != DynamicInstrumentationPayloadId::BinderTransaction as i32 {
                     return false;
                 }
                 let has_interface = event.payload.iter().any(|e| {

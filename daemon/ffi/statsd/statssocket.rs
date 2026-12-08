@@ -1,15 +1,14 @@
 //! Bindings for AStatsEvent NDK API.
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use log::warn;
 use statssocket_bindgen::{
     AStatsEvent as AStatsEvent_raw, AStatsEvent_addBoolAnnotation, AStatsEvent_obtain,
     AStatsEvent_release, AStatsEvent_setAtomId, AStatsEvent_write, AStatsEvent_writeBool,
-    AStatsEvent_writeInt32, AStatsEvent_writeInt32Array, AStatsEvent_writeInt64,
-    AStatsEvent_writeInt64Array, AStatsEvent_writeString,
+    AStatsEvent_writeByteArray, AStatsEvent_writeInt32, AStatsEvent_writeInt32Array,
+    AStatsEvent_writeInt64, AStatsEvent_writeInt64Array, AStatsEvent_writeString,
 };
 use std::ptr::NonNull;
 use uprobestats_c_string::c_string;
-use uprobestats_core::atom::{AtomWriter, Field, FieldAnnotation, UnstructuredAtom, Value};
 
 pub use statssocket_bindgen::AnnotationIds_ASTATSLOG_ANNOTATION_ID_IS_UID;
 
@@ -58,6 +57,14 @@ impl AStatsEvent {
         Ok(())
     }
 
+    /// Writes a byte array to the `AStatsEvent`.
+    pub fn write_byte_array(&mut self, value: &[u8]) {
+        // SAFETY:
+        // - `&mut self` is an exclusive reference to a non-null `AStatsEvent_raw`.
+        // - `value` is a non-null slice of `u8` values that outlive the function call.
+        unsafe { AStatsEvent_writeByteArray(self.as_ptr(), value.as_ptr(), value.len()) };
+    }
+
     /// Writes an `i32` slice to the `AStatsEvent`.
     pub fn write_int32_slice(&mut self, value: &[i32]) {
         // SAFETY:
@@ -88,7 +95,9 @@ impl AStatsEvent {
             bail!("Failed to write event. Error code: {res}")
         } else {
             if res == 0 {
-                warn!("Received 0 from AStatsEvent_write - atom may not be in use, or process is rate limited.");
+                warn!(
+                    "Received 0 from AStatsEvent_write - atom may not be in use, or process is rate limited."
+                );
             }
             Ok(())
         }
@@ -103,50 +112,5 @@ impl Drop for AStatsEvent {
     fn drop(&mut self) {
         // SAFETY: `&mut self` is an exclusive reference to a non-null `AStatsEvent_raw`.
         unsafe { AStatsEvent_release(self.as_ptr()) };
-    }
-}
-
-/// Implementation of `AtomWriter` for `AStatsEvent`.
-#[derive(Default)]
-pub struct AStatsEventWriter {}
-impl AtomWriter<UnstructuredAtom> for AStatsEventWriter {
-    fn write(&mut self, atom: UnstructuredAtom) -> Result<()> {
-        let mut event = AStatsEvent::new(atom.atom_id);
-        for Field { value, annotations } in atom.fields {
-            match value {
-                Value::Bool(value) => {
-                    event.write_bool(value);
-                    Ok(())
-                }
-                Value::Int32(value) => {
-                    event.write_int32(value);
-                    Ok(())
-                }
-                Value::Int64(value) => {
-                    event.write_int64(value);
-                    Ok(())
-                }
-                Value::String(value) => event.write_string(&value),
-                Value::Int32Vec(value) => {
-                    event.write_int32_slice(&value);
-                    Ok(())
-                }
-                Value::Int64Vec(value) => {
-                    event.write_int64_slice(&value);
-                    Ok(())
-                }
-            }?;
-            for annotation in annotations {
-                match annotation {
-                    FieldAnnotation::IsUid(value) => {
-                        event.add_bool_annotation(
-                            AnnotationIds_ASTATSLOG_ANNOTATION_ID_IS_UID,
-                            value,
-                        );
-                    }
-                }
-            }
-        }
-        event.write()
     }
 }

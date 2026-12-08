@@ -1,16 +1,20 @@
 use crate::{
     atom::{AtomWriter, Field, FieldAnnotation, UnstructuredAtom, Value},
-    bpf_handler::{DynamicInstrumentationPayloadIds, Handler},
+    bpf_handler::{
+        Handler,
+        dynamic_instrumentation_payload::{DynamicInstrumentationPayload, GenericMethodArgumentV1},
+    },
+    bpf_types::BpfMap,
     bridge_service::UprobeStatsBridgeService,
     config_resolver::ResolvedTask,
-    string::bytes_as_nonempty_str,
+    string::java_string_bytes_as_string,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use log::{debug, trace};
 use std::{collections::HashMap, num::TryFromIntError, time::Duration};
 use uprobestats_bpf_structs::AccessibilityEvent;
 use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats;
-use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::Entry::Entry;
+use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::Value::Value::IntValue;
 
 /// a11y handler
 #[derive(Default)]
@@ -22,13 +26,27 @@ pub struct AccessibilityHandler<A, B> {
 
 const A11Y_EVENT_WINDOW: Duration = Duration::from_secs(10);
 const ATOM_ID_ACCESSIBILITY_RUNTIME_PERMISSION_GRANT: u32 = 1217;
+const ATOM_ID_TAKE_SCREENSHOT_BY_ACCESSIBILITY_SERVICE: u32 = 1360;
+const CLASS_SYSTEM_ACTION_PERFORMER: &str =
+    "com.android.server.accessibility.SystemActionPerformer";
+const METHOD_PERFORM_SYSTEM_ACTION: &str = "performSystemAction";
+const PERFORM_SYSTEM_ACTION_ARG_POSITION: i32 = 0;
 
-// SAFETY: `AccessibilityEvent` is a struct defined in the given `MAP_PATH`, and is guaranteed to match the
+#[derive(Copy, Clone)]
+// Binder transaction codes correspond to method positions
+// in IAccessibilityServiceConnection.aidl.
+enum ScreenshotSourceAction {
+    TakeScreenshot = 37,
+    TakeScreenshotOfWindow = 38,
+    GlobalActionTakeScreenshot = 9,
+}
+
+// SAFETY: `AccessibilityEvent` is a struct defined in the given `MAP.path()`, and is guaranteed to match the
 // layout of the corresponding C struct.
 unsafe impl<A: AtomWriter<UnstructuredAtom>, B: UprobeStatsBridgeService> Handler
     for AccessibilityHandler<A, B>
 {
-    const MAP_PATH: &'static str = "/sys/fs/bpf/uprobestats/map_Accessibility_output_buf";
+    const MAP: BpfMap = BpfMap::AccessibilityOutputBuf;
     type T = AccessibilityEvent;
     fn on_item(&mut self, _task: &ResolvedTask, data: &AccessibilityEvent) -> Result<()> {
         if data.error_code < 0 {
@@ -36,13 +54,54 @@ unsafe impl<A: AtomWriter<UnstructuredAtom>, B: UprobeStatsBridgeService> Handle
         }
         let timestamp_ns = data.timestamp_ns;
         #[cfg(target_pointer_width = "32")]
-        let timestamp_ns = timestamp_ns.into();
+        let timestamp_ns: u64 = timestamp_ns.into();
         let variant = data.variant;
         trace!("variant={variant}, timestamp_ns={timestamp_ns}");
+        let is_direct_screenshot = variant == 2
+            && (data.code == ScreenshotSourceAction::TakeScreenshot as i32
+                || data.code == ScreenshotSourceAction::TakeScreenshotOfWindow as i32);
+
+        if is_direct_screenshot {
+            let action_val =
+                if data.code == ScreenshotSourceAction::TakeScreenshot as i32 { 1 } else { 2 };
+            let atom = UnstructuredAtom {
+                atom_id: ATOM_ID_TAKE_SCREENSHOT_BY_ACCESSIBILITY_SERVICE,
+                fields: vec![
+                    Field::new_with_annotation(
+                        Value::Int32(data.uid),
+                        FieldAnnotation::IsUid(true),
+                    ),
+                    Field::new(Value::Int32(action_val)),
+                    Field::new(Value::Int64(timestamp_ns.try_into()?)),
+                ],
+            };
+            self.writer.write(atom);
+        }
+
+        let is_global_action_screenshot =
+            variant == 3 && data.code == ScreenshotSourceAction::GlobalActionTakeScreenshot as i32;
+
+        if is_global_action_screenshot {
+            let atom = UnstructuredAtom {
+                atom_id: ATOM_ID_TAKE_SCREENSHOT_BY_ACCESSIBILITY_SERVICE,
+                fields: vec![
+                    Field::new_with_annotation(
+                        Value::Int32(data.uid),
+                        FieldAnnotation::IsUid(true),
+                    ),
+                    Field::new(Value::Int32(3)), // 3 maps to SCREENSHOT_ACTION_GLOBAL_ACTION_TAKE_SCREENSHOT
+                    Field::new(Value::Int64(timestamp_ns.try_into()?)),
+                ],
+            };
+            self.writer.write(atom);
+        }
+
         let event: Result<Option<Event>> = if data.variant == 1 {
             handle_permission_grant_event(&mut self.bridge_service, data, timestamp_ns)
         } else if data.variant == 2 {
             handle_a11y_event(&mut self.bridge_service, data, timestamp_ns)
+        } else if data.variant == 3 {
+            handle_global_action_event(&mut self.bridge_service, data, timestamp_ns)
         } else {
             bail!("Invalid variant: {variant}")
         };
@@ -62,7 +121,7 @@ unsafe impl<A: AtomWriter<UnstructuredAtom>, B: UprobeStatsBridgeService> Handle
             // Sort the events in descending order of timestamp, so that the most recent permission
             // grant is processed first. This is to ensure that the preceding a11y events
             // are associated with the correct permission grant.
-            events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            events.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
             a11y_runtime_permission_grants.extend(associate_events(events));
         }
         for AccessibilityRuntimePermissionGrant {
@@ -97,8 +156,10 @@ unsafe impl<A: AtomWriter<UnstructuredAtom>, B: UprobeStatsBridgeService> Handle
                     )),
                 ],
             };
-            self.writer.write(atom)?;
-            trace!("wrote atom {ATOM_ID_ACCESSIBILITY_RUNTIME_PERMISSION_GRANT} for permission {permission_name}");
+            self.writer.write(atom);
+            trace!(
+                "wrote atom {ATOM_ID_ACCESSIBILITY_RUNTIME_PERMISSION_GRANT} for permission {permission_name}"
+            );
         }
         Ok(())
     }
@@ -110,8 +171,16 @@ fn handle_permission_grant_event<B: UprobeStatsBridgeService>(
     timestamp_ns: u64,
 ) -> Result<Option<Event>> {
     // permission grant event
-    let package_name = bytes_as_nonempty_str(&data.package_name)?;
-    let permission_name = bytes_as_nonempty_str(&data.permission_name)?;
+    let package_name_cow = java_string_bytes_as_string(&data.package_name)?;
+    let package_name = package_name_cow.as_ref();
+    if package_name.is_empty() {
+        bail!("Expected non-empty package name");
+    }
+    let permission_name_cow = java_string_bytes_as_string(&data.permission_name)?;
+    let permission_name = permission_name_cow.as_ref();
+    if permission_name.is_empty() {
+        bail!("Expected non-empty permission name");
+    }
 
     trace!("package_name={package_name}, permission_name={permission_name}");
 
@@ -159,6 +228,41 @@ fn handle_a11y_event<B: UprobeStatsBridgeService>(
     Ok(Some(Event::new(uid, timestamp_ns, EventType::A11y(code))))
 }
 
+fn handle_global_action_event<B: UprobeStatsBridgeService>(
+    service: &mut B,
+    data: &AccessibilityEvent,
+    timestamp_ns: u64,
+) -> Result<Option<Event>> {
+    // GlobalAction event (performSystemAction)
+    let uid = data.uid;
+    let code = data.code;
+    trace!("uid={uid}, code={code}");
+
+    let payload = DynamicInstrumentationPayload::GenericMethodCallV1 {
+        class_name: CLASS_SYSTEM_ACTION_PERFORMER.to_string(),
+        method_name: METHOD_PERFORM_SYSTEM_ACTION.to_string(),
+        arguments: vec![GenericMethodArgumentV1 {
+            position: PERFORM_SYSTEM_ACTION_ARG_POSITION,
+            value: IntValue(code),
+        }],
+    };
+    let (payload_id, payload_entries) = payload.into_wire_format();
+
+    let wire_event = uprobestats::Event::Event {
+        uid,
+        timestampMs: Duration::from_nanos(timestamp_ns)
+            .as_millis()
+            .try_into()
+            .expect("timestamp in ms fits in i64"),
+        payloadId: payload_id,
+        payload: payload_entries,
+    };
+
+    let service = service.get()?;
+    service.enqueueEvent(&wire_event, false)?;
+    Ok(None)
+}
+
 // Associate the a11y events with the permission grants. The events are expected to be sorted in
 // descending order of timestamp, so that the most recent permission grant is processed first.
 // This is to ensure that the preceding a11y events are associated with the correct permission
@@ -197,7 +301,7 @@ fn associate_events(
             (
                 Some(AccessibilityRuntimePermissionGrant {
                     timestamp: permission_grant_timestamp,
-                    ref mut preceding_a11y_calls,
+                    preceding_a11y_calls,
                     ..
                 }),
                 Event { timestamp, variant: EventType::A11y(uid), .. },
@@ -230,34 +334,23 @@ impl Event {
 
 impl From<Event> for uprobestats::Event::Event {
     fn from(event: Event) -> Self {
+        let payload = match event.variant {
+            EventType::A11y(code) => DynamicInstrumentationPayload::BinderTransaction {
+                interface_name: "android.accessibilityservice.IAccessibilityServiceConnection"
+                    .to_string(),
+                code,
+            },
+            EventType::RuntimePermissionGrant(permission_name) => {
+                DynamicInstrumentationPayload::RuntimePermissionGrant { permission_name }
+            }
+        };
+        let (payload_id, payload_entries) = payload.into_wire_format();
+
         Self {
             uid: event.uid,
             timestampMs: event.timestamp.as_millis().try_into().unwrap(),
-            payloadId: match event.variant {
-                EventType::A11y(_) => DynamicInstrumentationPayloadIds::BinderTransaction as i32,
-                EventType::RuntimePermissionGrant(_) => {
-                    DynamicInstrumentationPayloadIds::RuntimePermissionGrant as i32
-                }
-            },
-            payload: match event.variant {
-                EventType::A11y(code) => vec![
-                    Entry {
-                        key: "CODE".to_string(),
-                        value: uprobestats::Value::Value::IntValue(code),
-                    },
-                    Entry {
-                        key: "INTERFACE_NAME".to_string(),
-                        value: uprobestats::Value::Value::StringValue(
-                            "android.accessibilityservice.IAccessibilityServiceConnection"
-                                .to_string(),
-                        ),
-                    },
-                ],
-                EventType::RuntimePermissionGrant(permission_name) => vec![Entry {
-                    key: "PERMISSION_NAME".to_string(),
-                    value: uprobestats::Value::Value::StringValue(permission_name),
-                }],
-            },
+            payloadId: payload_id,
+            payload: payload_entries,
         }
     }
 }
@@ -289,12 +382,14 @@ impl AccessibilityRuntimePermissionGrant {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::bpf_handler::dynamic_instrumentation_payload::DynamicInstrumentationPayloadId;
     use crate::{
         atom::test::TestAtomWriter,
         bridge_service::test::TestUprobeStatsBridgeService,
         config_resolver::{ResolvedProcess, ResolvedTask},
     };
     use binder::Status;
+    use libc::c_char;
     use mockall::predicate::*;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
@@ -302,7 +397,6 @@ mod test {
     use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::{
         self, IUprobeStatsBridgeService::MockIUprobeStatsBridgeService,
     };
-    use zerocopy::FromBytes;
 
     const TEST_PACKAGE_NAME: &str = "pkg.name";
     const TEST_PERMISSION_NAME: &str = "android.permission.A";
@@ -330,10 +424,26 @@ mod test {
                 name: TEST_PACKAGE_NAME.to_string(),
             },
             resolved_probes: vec![],
-            bpf_map_paths: HashSet::new(),
+            bpf_maps: HashSet::new(),
             statsd_logging_config: None,
         };
         (handler, task)
+    }
+
+    fn create_java_string_bytes(s: &str) -> uprobestats_bpf_structs::JavaStringBytes {
+        let bytes = s.as_bytes();
+        let mut data = [0; 128];
+        for (i, &b) in bytes.iter().enumerate() {
+            if i < 128 {
+                data[i] = b as c_char;
+            }
+        }
+        uprobestats_bpf_structs::JavaStringBytes {
+            encoding: 0,
+            length_bytes: bytes.len() as u32,
+            original_char_count: bytes.len() as u32,
+            data,
+        }
     }
 
     fn create_permission_event(
@@ -341,25 +451,15 @@ mod test {
         perm_name: &str,
         timestamp: Duration,
     ) -> AccessibilityEvent {
-        let mut permission_event = AccessibilityEvent {
+        AccessibilityEvent {
             error_code: 0,
             variant: 1,
             timestamp_ns: timestamp.as_nanos().try_into().unwrap(),
             uid: 0,
             code: 0,
-            package_name: [0; 128],
-            permission_name: [0; 128],
-        };
-
-        let pkg_name: &[libc::c_char] = FromBytes::ref_from_bytes(pkg_name.as_bytes())
-            .expect("Always valid to convert [u8] to [i8].");
-        permission_event.package_name[..pkg_name.len()].copy_from_slice(pkg_name);
-
-        let perm_name: &[libc::c_char] = FromBytes::ref_from_bytes(perm_name.as_bytes())
-            .expect("Always valid to convert [u8] to [i8].");
-        permission_event.permission_name[..perm_name.len()].copy_from_slice(perm_name);
-
-        permission_event
+            package_name: create_java_string_bytes(pkg_name),
+            permission_name: create_java_string_bytes(perm_name),
+        }
     }
 
     fn create_a11y_event(uid: i32, code: i32, timestamp: Duration) -> AccessibilityEvent {
@@ -369,8 +469,8 @@ mod test {
             uid,
             code,
             timestamp_ns: timestamp.as_nanos().try_into().unwrap(),
-            package_name: [0; 128],
-            permission_name: [0; 128],
+            package_name: create_java_string_bytes(""),
+            permission_name: create_java_string_bytes(""),
         }
     }
 
@@ -392,7 +492,7 @@ mod test {
                 if event.timestampMs != timestamp.as_millis().try_into().unwrap() {
                     return false;
                 }
-                if event.payloadId != DynamicInstrumentationPayloadIds::BinderTransaction as i32 {
+                if event.payloadId != DynamicInstrumentationPayloadId::BinderTransaction as i32 {
                     return false;
                 }
                 let has_code = event.payload.iter().any(|e| {
@@ -428,14 +528,56 @@ mod test {
                 if event.timestampMs != timestamp.as_millis().try_into().unwrap() {
                     return false;
                 }
-                if event.payloadId != DynamicInstrumentationPayloadIds::RuntimePermissionGrant as i32 {
+                if event.payloadId != DynamicInstrumentationPayloadId::RuntimePermissionGrant as i32 {
                     return false;
                 }
-                let has_permission = event.payload.iter().any(|e| {
+                event.payload.iter().any(|e| {
                     e.key == "PERMISSION_NAME"
                         && matches!(&e.value, uprobestats::Value::Value::StringValue(s) if s == &permission_name)
+                })
+            })
+            .returning(|_, _| Ok(()))
+            .once();
+    }
+
+    fn expect_enqueue_global_action_event(
+        mock_bridge: &mut MockIUprobeStatsBridgeService,
+        uid: i32,
+        timestamp: Duration,
+        code: i32,
+    ) {
+        mock_bridge
+            .expect_enqueueEvent()
+            .withf(move |event, flush| {
+                if *flush {
+                    return false;
+                }
+                if event.uid != uid {
+                    return false;
+                }
+                if event.timestampMs != timestamp.as_millis().try_into().unwrap() {
+                    return false;
+                }
+                if event.payloadId != DynamicInstrumentationPayloadId::GenericMethodCallV1 as i32 {
+                    return false;
+                }
+                let has_class = event.payload.iter().any(|e| {
+                    e.key == "CLASS_NAME"
+                        && matches!(&e.value, uprobestats::Value::Value::StringValue(s) if s == CLASS_SYSTEM_ACTION_PERFORMER)
                 });
-                has_permission
+                let has_method = event.payload.iter().any(|e| {
+                    e.key == "METHOD_NAME"
+                        && matches!(&e.value, uprobestats::Value::Value::StringValue(s) if s == METHOD_PERFORM_SYSTEM_ACTION)
+                });
+                let has_arg_position = event.payload.iter().any(|e| {
+                    e.key == "POSITION"
+                        && matches!(&e.value, IntValue(v) if *v == PERFORM_SYSTEM_ACTION_ARG_POSITION)
+                });
+                let has_arg_value = event.payload.iter().any(|e| {
+                    e.key == "VALUE"
+                        && matches!(&e.value, IntValue(v) if *v == code)
+                });
+                has_class && has_method && has_arg_position && has_arg_value
             })
             .returning(|_, _| Ok(()))
             .once();
@@ -895,8 +1037,8 @@ mod test {
                 uid: 0,
                 code: 0,
                 timestamp_ns: 0,
-                package_name: [0; 128],
-                permission_name: [0; 128],
+                package_name: create_java_string_bytes(""),
+                permission_name: create_java_string_bytes(""),
             },
         );
 
@@ -972,13 +1114,10 @@ mod test {
 
         assert_eq!(handler.writer.written.len(), 2);
 
-        handler.writer.written.sort_by_key(|a| {
-            if let Value::Int32(uid) = a.fields[0].value {
-                uid
-            } else {
-                0
-            }
-        });
+        handler
+            .writer
+            .written
+            .sort_by_key(|a| if let Value::Int32(uid) = a.fields[0].value { uid } else { 0 });
 
         let atom_a = handler.writer.written[0].clone();
         let expected_a = UnstructuredAtom {
@@ -1032,6 +1171,170 @@ mod test {
         let data = create_permission_event(TEST_PACKAGE_NAME, "", Duration::from_secs(1));
         assert!(handler.on_item(&task, &data).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn take_screenshot_reported_for_code_37() -> Result<()> {
+        let mut mock_bridge = MockIUprobeStatsBridgeService::new();
+        let a11y_timestamp = Duration::from_millis(50);
+        let a11y_code = ScreenshotSourceAction::TakeScreenshot as i32;
+        expect_enqueue_a11y_event(&mut mock_bridge, TEST_UID, a11y_timestamp, a11y_code);
+
+        let (mut handler, task) = setup_handler_and_task(mock_bridge);
+        handler.on_item(&task, &create_a11y_event(TEST_UID, a11y_code, a11y_timestamp))?;
+        handler.on_finished()?;
+
+        assert_eq!(handler.writer.written.len(), 1);
+        let atom = handler.writer.written[0].clone();
+
+        let expected = UnstructuredAtom {
+            atom_id: ATOM_ID_TAKE_SCREENSHOT_BY_ACCESSIBILITY_SERVICE,
+            fields: vec![
+                Field::new_with_annotation(Value::Int32(TEST_UID), FieldAnnotation::IsUid(true)),
+                Field::new(Value::Int32(1)),
+                Field::new(Value::Int64(a11y_timestamp.as_nanos().try_into()?)),
+            ],
+        };
+        assert_eq!(atom, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn take_screenshot_of_window_reported_for_code_38() -> Result<()> {
+        let mut mock_bridge = MockIUprobeStatsBridgeService::new();
+        let a11y_timestamp = Duration::from_millis(50);
+        let a11y_code = ScreenshotSourceAction::TakeScreenshotOfWindow as i32;
+        expect_enqueue_a11y_event(&mut mock_bridge, TEST_UID, a11y_timestamp, a11y_code);
+
+        let (mut handler, task) = setup_handler_and_task(mock_bridge);
+        handler.on_item(&task, &create_a11y_event(TEST_UID, a11y_code, a11y_timestamp))?;
+        handler.on_finished()?;
+
+        assert_eq!(handler.writer.written.len(), 1);
+        let atom = handler.writer.written[0].clone();
+
+        let expected = UnstructuredAtom {
+            atom_id: ATOM_ID_TAKE_SCREENSHOT_BY_ACCESSIBILITY_SERVICE,
+            fields: vec![
+                Field::new_with_annotation(Value::Int32(TEST_UID), FieldAnnotation::IsUid(true)),
+                Field::new(Value::Int32(2)),
+                Field::new(Value::Int64(a11y_timestamp.as_nanos().try_into()?)),
+            ],
+        };
+        assert_eq!(atom, expected);
+        Ok(())
+    }
+    #[test]
+    fn perform_global_action_reported_for_variant_3() -> Result<()> {
+        let mut mock_bridge = MockIUprobeStatsBridgeService::new();
+        let a11y_timestamp = Duration::from_millis(50);
+        let a11y_code = ScreenshotSourceAction::GlobalActionTakeScreenshot as i32;
+        expect_enqueue_global_action_event(&mut mock_bridge, TEST_UID, a11y_timestamp, a11y_code);
+
+        let (mut handler, task) = setup_handler_and_task(mock_bridge);
+        let mut data = create_a11y_event(TEST_UID, a11y_code, a11y_timestamp);
+        data.variant = 3;
+
+        handler.on_item(&task, &data)?;
+        handler.on_finished()?;
+
+        assert_eq!(handler.writer.written.len(), 1);
+        let atom = handler.writer.written[0].clone();
+
+        let expected = UnstructuredAtom {
+            atom_id: ATOM_ID_TAKE_SCREENSHOT_BY_ACCESSIBILITY_SERVICE,
+            fields: vec![
+                Field::new_with_annotation(Value::Int32(TEST_UID), FieldAnnotation::IsUid(true)),
+                Field::new(Value::Int32(3)), // 3 maps to SCREENSHOT_ACTION_GLOBAL_ACTION_TAKE_SCREENSHOT
+                Field::new(Value::Int64(a11y_timestamp.as_nanos().try_into()?)),
+            ],
+        };
+        assert_eq!(atom, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn perform_global_action_non_screenshot_enqueued_but_no_atom() -> Result<()> {
+        let mut mock_bridge = MockIUprobeStatsBridgeService::new();
+        let a11y_timestamp = Duration::from_millis(50);
+        let a11y_code = 1; // GlobalActionBack, not screenshot
+        expect_enqueue_global_action_event(&mut mock_bridge, TEST_UID, a11y_timestamp, a11y_code);
+
+        let (mut handler, task) = setup_handler_and_task(mock_bridge);
+        let mut data = create_a11y_event(TEST_UID, a11y_code, a11y_timestamp);
+        data.variant = 3;
+
+        handler.on_item(&task, &data)?;
+        handler.on_finished()?;
+
+        // No atom should be written because it's not a screenshot action
+        assert_eq!(handler.writer.written.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn permission_grant_after_global_action_is_not_associated() -> Result<()> {
+        let global_action_timestamp = Duration::from_millis(1);
+        let permission_timestamp = Duration::from_millis(2);
+        let global_action_code = 1; // GlobalActionBack
+
+        let mut mock_bridge = MockIUprobeStatsBridgeService::new();
+        mock_bridge
+            .expect_packageHasEnabledAccessibilityService()
+            .with(eq(TEST_PACKAGE_NAME))
+            .returning(|_| Ok(true));
+        mock_bridge
+            .expect_getUidForPackage()
+            .with(eq(TEST_PACKAGE_NAME))
+            .returning(move |_| Ok(TEST_UID));
+
+        expect_enqueue_global_action_event(
+            &mut mock_bridge,
+            TEST_UID,
+            global_action_timestamp,
+            global_action_code,
+        );
+        expect_enqueue_permission_grant_event(
+            &mut mock_bridge,
+            TEST_UID,
+            permission_timestamp,
+            TEST_PERMISSION_NAME,
+        );
+
+        let (mut handler, task) = setup_handler_and_task(mock_bridge);
+
+        // 1. Global Action
+        let mut global_action_data =
+            create_a11y_event(TEST_UID, global_action_code, global_action_timestamp);
+        global_action_data.variant = 3;
+        handler.on_item(&task, &global_action_data)?;
+
+        // 2. Permission Grant
+        handler.on_item(
+            &task,
+            &create_permission_event(TEST_PACKAGE_NAME, TEST_PERMISSION_NAME, permission_timestamp),
+        )?;
+
+        handler.on_finished()?;
+
+        // Verify only one atom written (the correlation atom for the permission grant)
+        assert_eq!(handler.writer.written.len(), 1);
+        let atom = handler.writer.written[0].clone();
+
+        // The correlation atom should have EMPTY preceding calls
+        let expected = UnstructuredAtom {
+            atom_id: ATOM_ID_ACCESSIBILITY_RUNTIME_PERMISSION_GRANT,
+            fields: vec![
+                Field::new_with_annotation(Value::Int32(TEST_UID), FieldAnnotation::IsUid(true)),
+                Field::new(Value::String(TEST_PERMISSION_NAME.to_string())),
+                Field::new(Value::Int64(permission_timestamp.as_millis().try_into()?)),
+                Field::new(Value::Int32Vec(vec![])), // Empty
+                Field::new(Value::Int64Vec(vec![])), // Empty
+            ],
+        };
+
+        assert_eq!(atom, expected);
         Ok(())
     }
 }

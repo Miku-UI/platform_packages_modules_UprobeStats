@@ -2,13 +2,15 @@
 use anyhow::Result;
 use std::marker::PhantomData;
 use uprobestats_bpf::{
-    bpf_map_close, bpf_map_delete_elem, bpf_map_get_first_key, bpf_map_lookup_elem,
-    bpf_map_open_exclusive_rw, bpf_map_update_elem, UpdateMapElemFlags,
+    UpdateMapElemFlags, bpf_map_close, bpf_map_delete_elem, bpf_map_get_first_key,
+    bpf_map_lookup_elem, bpf_map_open_exclusive_rw, bpf_map_update_elem,
 };
 use uprobestats_bpf_bindgen::BpfMapHandle;
 use uprobestats_core::bpf_map::BpfMap;
 
 pub mod binder_transaction;
+pub mod generic_argument_configs;
+pub mod nfc_transceive;
 
 /// Provides safe access to a BPF map.
 ///
@@ -22,10 +24,10 @@ pub struct BpfMapAccessor<M> {
 impl<M: BpfMap> BpfMapAccessor<M> {
     /// Creates a new `BpfMapAccessor`.
     ///
-    /// This function opens the BPF map at the path specified by `M::MAP_PATH`
+    /// This function opens the BPF map at the path associated with `M::MAP`
     /// and returns a new `BpfMapAccessor` that can be used to interact with it.
     pub fn new() -> Result<Self> {
-        let handle = bpf_map_open_exclusive_rw(M::MAP_PATH)?;
+        let handle = bpf_map_open_exclusive_rw(M::MAP.path())?;
         Ok(Self { handle, _map: PhantomData })
     }
 
@@ -71,6 +73,17 @@ impl<M: BpfMap> BpfMapAccessor<M> {
     pub fn delete(&self, key: &M::K) -> Result<bool> {
         // SAFETY: safe by the constraints guaranteed by the implementor of `BpfMap`.
         unsafe { bpf_map_delete_elem::<M::CKey>(self.handle, M::to_c_key(key)) }
+    }
+
+    /// Drains all entries from the map.
+    pub fn drain(&self) -> Result<()> {
+        while let Some(key) = self.get_first_key()? {
+            let deleted = self.delete(&key)?;
+            if !deleted {
+                anyhow::bail!("Failed to delete key");
+            }
+        }
+        Ok(())
     }
 }
 

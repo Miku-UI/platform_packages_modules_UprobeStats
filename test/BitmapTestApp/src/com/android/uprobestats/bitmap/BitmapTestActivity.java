@@ -17,8 +17,9 @@
 package com.android.uprobestats.bitmap;
 
 import android.app.Activity;
-import android.os.Bundle;
+import android.content.Intent;
 import android.graphics.BitmapFactory;
+import android.os.Bundle;
 
 public class BitmapTestActivity extends Activity {
     private static final String TAG = BitmapTestActivity.class.getSimpleName();
@@ -27,6 +28,22 @@ public class BitmapTestActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        handleIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleIntent(intent);
+    }
+
+    private void handleIntent(Intent intent) {
+        if ("action.ALLOCATE".equals(intent.getAction())) {
+            doAllocations();
+        }
+    }
+
+    private void doAllocations() {
         android.graphics.Bitmap.createBitmap(100, 100,
                 android.graphics.Bitmap.Config.ARGB_8888);
         BitmapFactory.Options options = new BitmapFactory.Options();

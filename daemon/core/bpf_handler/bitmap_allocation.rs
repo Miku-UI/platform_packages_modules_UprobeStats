@@ -2,12 +2,13 @@
 use crate::{
     atom::{AtomWriter, CodegenAtom},
     bpf_handler::Handler,
+    bpf_types::BpfMap,
     config_resolver::ResolvedTask,
     string::bytes_as_str,
 };
 use anyhow::Result;
 use log::trace;
-use rand::{thread_rng, Rng};
+use rand::{prelude::*, rng};
 use std::collections::HashMap;
 use std::vec::Vec;
 use uprobestats_bpf_structs::{
@@ -21,10 +22,10 @@ pub struct BitmapAllocationHandlerV0<C> {
     writer: C,
 }
 
-// SAFETY: `BitmapEvent` is a struct defined in the given `MAP_PATH`, and is guaranteed to match the
+// SAFETY: `BitmapEvent` is a struct defined in the given `MAP.path()`, and is guaranteed to match the
 // layout of the corresponding C struct.
 unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV0<C> {
-    const MAP_PATH: &'static str = "/sys/fs/bpf/uprobestats/map_BitmapAllocation_output";
+    const MAP: BpfMap = BpfMap::BitmapAllocationOutput;
     type T = BitmapEvent;
     fn on_item(&mut self, task: &ResolvedTask, data: &BitmapEvent) -> Result<()> {
         trace!("BitmapEvent from v0 handler: {data:?}");
@@ -33,7 +34,7 @@ unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV0<C>
             width: data.width.try_into()?,
             height: data.height.try_into()?,
         };
-        self.writer.write(atom)?;
+        self.writer.write(atom);
         Ok(())
     }
 }
@@ -65,10 +66,10 @@ pub struct BitmapAllocationHandlerV1<C> {
     activity_name: String,
 }
 
-// SAFETY: `BitmapEvent` is a struct defined in the given `MAP_PATH`, and is guaranteed to match the
+// SAFETY: `BitmapEvent` is a struct defined in the given `MAP.path()`, and is guaranteed to match the
 // layout of the corresponding C struct.
 unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV1<C> {
-    const MAP_PATH: &'static str = "/sys/fs/bpf/uprobestats/map_BitmapAllocation_output";
+    const MAP: BpfMap = BpfMap::BitmapAllocationOutput;
     type T = BitmapEvent;
     fn on_item(&mut self, task: &ResolvedTask, data: &BitmapEvent) -> Result<()> {
         trace!("BitmapEvent from v1 handler: {data:?}");
@@ -85,7 +86,7 @@ unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV1<C>
                     uid: metadata.uid,
                     width: metadata.width,
                     height: metadata.height,
-                })?;
+                });
                 self.bitmaps.insert(data.native_ptr as u64, metadata);
                 let bitmap_size: i64 = data.bitmap_size.try_into()?;
                 self.current_total_bitmap_size += bitmap_size;
@@ -115,7 +116,7 @@ unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV1<C>
                     pixel_storage_type: data.pixel_storage_type.try_into()?,
                     activity_name: self.activity_name.clone(),
                 };
-                self.codegen_writer.write(atom)?;
+                self.codegen_writer.write(atom);
                 Ok(())
             }
             _ => Ok(()),
@@ -124,9 +125,9 @@ unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV1<C>
 
     fn on_finished(&mut self) -> Result<()> {
         trace!("BitmapAllocationHandler finished");
-        let mut rng = thread_rng();
+        let mut rng = rng();
         {
-            let snapshot_id: i64 = rng.gen();
+            let snapshot_id: i64 = rng.random();
             for metadata in &self.bitmap_snapshot_at_max_size {
                 let atom = CodegenAtom::AndroidGraphicsBitmapAllocationSnapshot {
                     uid: metadata.uid,
@@ -134,14 +135,14 @@ unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV1<C>
                     height: metadata.height,
                     pixel_storage_type: metadata.pixel_storage_type,
                     snapshot_id,
-                    snapshot_type: 1, // SnapshotTypeMaxAllocationSize
+                    snapshot_type: 2, // SnapshotTypeMaxAllocationSize
                     activity_name: metadata.activity_name.clone(),
                 };
-                self.codegen_writer.write(atom)?;
+                self.codegen_writer.write(atom);
             }
         }
         {
-            let snapshot_id: i64 = rng.gen();
+            let snapshot_id: i64 = rng.random();
             for metadata in self.bitmaps.values() {
                 let atom = CodegenAtom::AndroidGraphicsBitmapAllocationSnapshot {
                     uid: metadata.uid,
@@ -149,10 +150,10 @@ unsafe impl<C: AtomWriter<CodegenAtom>> Handler for BitmapAllocationHandlerV1<C>
                     height: metadata.height,
                     pixel_storage_type: metadata.pixel_storage_type,
                     snapshot_id,
-                    snapshot_type: 2, // SnapshotTypeRandomSample
+                    snapshot_type: 1, // SnapshotTypeRandomSample
                     activity_name: metadata.activity_name.clone(),
                 };
-                self.codegen_writer.write(atom)?;
+                self.codegen_writer.write(atom);
             }
             Ok(())
         }
@@ -175,7 +176,7 @@ mod test {
             duration: Duration::from_secs(0),
             resolved_process: ResolvedProcess { pid: 0, uid, name: "".to_string() },
             resolved_probes: vec![],
-            bpf_map_paths: HashSet::new(),
+            bpf_maps: HashSet::new(),
             statsd_logging_config: None,
         }
     }
@@ -311,7 +312,7 @@ mod test {
             assert_eq!(*uid, 1004);
             assert_eq!(*width, 50);
             assert_eq!(*height, 50);
-            assert_eq!(*snapshot_type, 1); // SnapshotTypeMaxAllocationSize
+            assert_eq!(*snapshot_type, 2); // SnapshotTypeMaxAllocationSize
         } else {
             panic!("Wrong atom written: {:?}", atom_max);
         }
@@ -329,7 +330,7 @@ mod test {
             assert_eq!(*uid, 1004);
             assert_eq!(*width, 50);
             assert_eq!(*height, 50);
-            assert_eq!(*snapshot_type, 2); // SnapshotTypeRandomSample
+            assert_eq!(*snapshot_type, 1); // SnapshotTypeRandomSample
         } else {
             panic!("Wrong atom written: {:?}", atom_rand);
         }
@@ -393,7 +394,7 @@ mod test {
             assert_eq!(*uid, 1005);
             assert_eq!(*width, 50);
             assert_eq!(*height, 50);
-            assert_eq!(*snapshot_type, 1); // SnapshotTypeMaxAllocationSize
+            assert_eq!(*snapshot_type, 2); // SnapshotTypeMaxAllocationSize
         } else {
             panic!("Wrong atom written: {:?}", atom_max);
         }

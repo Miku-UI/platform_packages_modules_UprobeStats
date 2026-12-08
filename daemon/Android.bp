@@ -31,6 +31,14 @@ rust_defaults {
 }
 
 rust_defaults {
+    name: "uprobestats_flags_rustlibs_test_defaults",
+    rustlibs: [
+        "libuprobestats_flags_rust_test",
+        "libuprobestats_mainline_flags_rust_test",
+    ],
+}
+
+rust_defaults {
     name: "uprobestats_proto_rustlibs_defaults",
     rustlibs: [
         "libprotobuf",
@@ -46,9 +54,6 @@ rust_defaults {
     }) + select(release_flag("RELEASE_UPROBESTATS_SERVICE"), {
         true: ["binder-service"],
         default: [],
-    }) + select(product_variable("debuggable"), {
-        true: ["art-test"],
-        false: [],
     }),
 }
 
@@ -60,15 +65,15 @@ rust_binary {
         "uprobestats_features_defaults",
         "uprobestats_flags_rustlibs_defaults",
         "uprobestats_core_rustlibs_defaults",
-        "uprobestats_flags_rustlibs_defaults",
     ],
     prefer_rlib: true,
     rustlibs: [
         "libatrace_rust",
         "libbinder_rs",
         "librustutils",
-        "libstatslog_uprobestats_rs",
         "libuprobestats_android",
+        "libuprobestats_android_statsd",
+        "libuprobestats_core",
         "uprobestats-service-aidl-rust",
     ],
 }

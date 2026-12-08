@@ -1,10 +1,10 @@
 //! Abstraction for dealing with statsd atoms.
-use anyhow::Result;
+use crate::bpf_types::{BpfMap, BpfProgram};
 
 /// Trait for something that can write atoms. Implemented by statsd libraries, abstracted for tests.
 pub trait AtomWriter<A> {
     /// Write the atom to its destination.
-    fn write(&mut self, atom: A) -> Result<()>;
+    fn write(&mut self, atom: A);
 }
 
 /// An unstructured atom is one that doesn't have a compile-time defined structure, and is
@@ -48,6 +48,7 @@ pub enum Value {
     String(String),
     Int32Vec(Vec<i32>),
     Int64Vec(Vec<i64>),
+    Bytes(Vec<u8>),
 }
 
 /// An annotation on a field.
@@ -62,6 +63,10 @@ pub enum FieldAnnotation {
 #[allow(missing_docs)]
 #[derive(Debug, PartialEq, Clone)]
 pub enum CodegenAtom {
+    NfcTransceiveSelectAidReported {
+        uid: i32,
+        aid: String,
+    },
     SetComponentEnabledSettingReported {
         package_name: String,
         class_name: String,
@@ -108,6 +113,110 @@ pub enum CodegenAtom {
         snapshot_type: i32,
         activity_name: String,
     },
+    SuspiciousWakelockBehaviorReported {
+        behavior_type: i32,
+        uid: i32,
+        flags: i32,
+        tag: String,
+    },
+    UprobeStatsInvocation {
+        invocation_type: UprobeStatsInvocationType,
+    },
+    UprobeStatsInternalError {
+        error_type: UprobeStatsInternalErrorType,
+        task_id: i64,
+        bpf_program: Option<BpfProgram>,
+        bpf_map: Option<BpfMap>,
+        failure_point: i64,
+    },
+    UprobeStatsBpfMapPolled {
+        bpf_map: BpfMap,
+        duration_millis: i64,
+        total_events: i64,
+        task_id: i64,
+    },
+    UprobeStatsBpfAttached {
+        bpf_program: BpfProgram,
+        fully_qualified_class_name: String,
+        method_name: String,
+        process_name: String,
+        task_id: i64,
+    },
+}
+
+/// Mirrors the same enum in uprobestats_extension_atoms.proto
+#[allow(missing_docs)]
+#[derive(Debug, PartialEq, Clone)]
+pub enum UprobeStatsInvocationType {
+    ServiceStarted,
+    StartTasksReceived,
+}
+
+// mirrors the same enum in uprobestats_extension_atoms.proto
+#[allow(missing_docs)]
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum UprobeStatsInternalErrorType {
+    BinderFilterCleanupFailed,
+    BinderFilterSetupFailed,
+    BpfProgramAttachFailed,
+    BpfProgramError,
+    BpfRingBufferCreateFailed,
+    BpfRingBufferDataInvalid,
+    BpfRingBufferPollFailed,
+    ConfigParseFailed,
+    ConfigProtoUnmarshalFailed,
+    ConfigValidationFailed,
+    ConfigGuardrailDisallowed,
+    ConfigOffsetResolutionFailed,
+    ConfigFlagDisabled,
+    ConfigProcessResolutionFailed,
+    TaskConflict,
+    TaskExecutionFailed,
+}
+
+/// Builder for `CodegenAtom::UprobeStatsInternalError`.
+pub struct InternalErrorBuilder {
+    error_type: UprobeStatsInternalErrorType,
+    task_id: i64,
+    bpf_program: Option<BpfProgram>,
+    bpf_map: Option<BpfMap>,
+    failure_point: i64,
+}
+
+impl InternalErrorBuilder {
+    /// Create a new builder with the required fields.
+    pub fn new(error_type: UprobeStatsInternalErrorType, task_id: i64) -> Self {
+        Self { error_type, task_id, bpf_program: None, bpf_map: None, failure_point: 0 }
+    }
+
+    /// Set the BPF program associated with the error.
+    pub fn with_bpf_program(mut self, bpf_program: BpfProgram) -> Self {
+        self.bpf_program = Some(bpf_program);
+        self
+    }
+
+    /// Set the BPF map associated with the error.
+    pub fn with_bpf_map(mut self, bpf_map: BpfMap) -> Self {
+        self.bpf_map = Some(bpf_map);
+        self
+    }
+
+    /// Set the failure point offset for the error.
+    pub fn with_failure_point(mut self, failure_point: i64) -> Self {
+        self.failure_point = failure_point;
+        self
+    }
+
+    /// Build the `CodegenAtom`.
+    pub fn build(self) -> CodegenAtom {
+        CodegenAtom::UprobeStatsInternalError {
+            error_type: self.error_type,
+            task_id: self.task_id,
+            bpf_program: self.bpf_program,
+            bpf_map: self.bpf_map,
+            failure_point: self.failure_point,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,9 +233,8 @@ pub mod test {
     }
 
     impl<A> AtomWriter<A> for TestAtomWriter<A> {
-        fn write(&mut self, atom: A) -> Result<()> {
+        fn write(&mut self, atom: A) {
             self.written.push(atom);
-            Ok(())
         }
     }
 }

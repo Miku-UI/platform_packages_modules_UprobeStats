@@ -1,19 +1,21 @@
 use crate::{
     atom::{AtomWriter, CodegenAtom},
-    bpf_handler::{get_current_timestamp_millis, DynamicInstrumentationPayloadIds, Handler},
+    bpf_handler::{
+        Handler, dynamic_instrumentation_payload::DynamicInstrumentationPayload,
+        get_current_timestamp_millis,
+    },
+    bpf_types::{BpfMap, BpfProgram},
     bridge_service::UprobeStatsBridgeService,
     config_resolver::ResolvedTask,
     device_properties::DeviceProperties,
-    error::UprobeStatsError,
-    string::{bytes_as_nonempty_str, bytes_as_str},
+    error::UprobeStatsErrorKind,
+    string::java_string_bytes_as_string,
 };
 use anyhow::Result;
 use log::{debug, trace};
 use std::ffi::c_long;
 use uprobestats_bpf_structs::{BindServiceLocked, ComponentEnabledSetting};
-use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::{
-    Entry::Entry, Event::Event, Value::Value,
-};
+use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::Event::Event;
 
 const COMPONENT_ENABLED_STATE_DISABLED: i32 = 2; // PackageManager#COMPONENT_ENABLED_STATE_DISABLED (all values greater than or equal to are disabled states)
 
@@ -25,7 +27,7 @@ pub struct ComponentEnabledSettingHandler<A, B, D> {
     device_properties: D,
 }
 
-// SAFETY: `ComponentEnabledSetting` is a struct defined in the given `MAP_PATH`, and is guaranteed to match the
+// SAFETY: `ComponentEnabledSetting` is a struct defined in the given `MAP.path()`, and is guaranteed to match the
 // layout of the corresponding C struct.
 unsafe impl<A, B, D> Handler for ComponentEnabledSettingHandler<A, B, D>
 where
@@ -33,21 +35,28 @@ where
     B: UprobeStatsBridgeService,
     D: DeviceProperties,
 {
-    const MAP_PATH: &'static str =
-        "/sys/fs/bpf/uprobestats/map_DisruptiveApp_ComponentEnabledSetting_output_buf";
-    const PROG_PATH: Option<&'static str> =
-        Some("/sys/fs/bpf/uprobestats/prog_DisruptiveApp_uprobe_set_component_enabled_setting");
+    const MAP: BpfMap = BpfMap::DisruptiveAppComponentEnabledSettingOutputBuf;
+    const PROG: Option<BpfProgram> = Some(BpfProgram::DisruptiveAppSetComponentEnabledSetting);
     type T = ComponentEnabledSetting;
     fn on_item(&mut self, _task: &ResolvedTask, data: &ComponentEnabledSetting) -> Result<()> {
         if data.error_code < 0 {
-            return Err(UprobeStatsError::BpfProgramError(data.error_code).into());
+            return Err(UprobeStatsErrorKind::BpfProgramError(data.error_code).into());
         }
-        let package_name = bytes_as_nonempty_str(&data.package_name)
-            .map_err(|_| UprobeStatsError::BpfDataInvalid(1))?;
-        let class_name = bytes_as_nonempty_str(&data.class_name)
-            .map_err(|_| UprobeStatsError::BpfDataInvalid(2))?;
+        let package_cow = java_string_bytes_as_string(&data.package_name)
+            .map_err(|_| UprobeStatsErrorKind::BpfDataInvalid(1))?;
+        let package_name = package_cow.as_ref();
+        if package_name.is_empty() {
+            return Err(UprobeStatsErrorKind::BpfDataInvalid(1).into());
+        }
+        let class_cow = java_string_bytes_as_string(&data.class_name)
+            .map_err(|_| UprobeStatsErrorKind::BpfDataInvalid(2))?;
+        let class_name = class_cow.as_ref();
+        if class_name.is_empty() {
+            return Err(UprobeStatsErrorKind::BpfDataInvalid(2).into());
+        }
         let new_state = data.new_state;
-        let calling_package_name = bytes_as_str(&data.calling_package_name)?;
+        let calling_package_cow = java_string_bytes_as_string(&data.calling_package_name)?;
+        let calling_package_name = calling_package_cow.as_ref();
 
         let is_disabled_launcher_activity = self
             .check_disabled_launcher_activity_and_log_to_statsd(
@@ -89,7 +98,9 @@ where
         let service = self.bridge_service.get()?;
         let is_launcher_activity = service.isLauncherActivity(package_name, class_name, true)?;
 
-        debug!("ComponentEnabledSetting: package_name={package_name:?}, class_name={class_name:?}, new_state={new_state:?}, calling_package_name={calling_package_name:?}, is_launcher_activity={is_launcher_activity}");
+        debug!(
+            "ComponentEnabledSetting: package_name={package_name:?}, class_name={class_name:?}, new_state={new_state:?}, calling_package_name={calling_package_name:?}, is_launcher_activity={is_launcher_activity}"
+        );
         if !self.device_properties.is_user_build() {
             self.writer.write(CodegenAtom::SetComponentEnabledSettingReported {
                 package_name: package_name.to_string(),
@@ -97,7 +108,7 @@ where
                 new_state,
                 calling_package_name: calling_package_name.to_string(),
                 is_launcher_activity,
-            })?;
+            });
         }
         if is_launcher_activity && !calling_package_name.is_empty() {
             let calling_uid = if calling_package_name == "shell" {
@@ -112,7 +123,7 @@ where
             self.writer.write(CodegenAtom::DisabledLauncherActivityUidsReported {
                 calling_uid,
                 disabled_activity_uid,
-            })?;
+            });
         }
         Ok(is_launcher_activity)
     }
@@ -123,28 +134,20 @@ where
         class_name: &str,
         calling_package_name: &str,
     ) -> Result<()> {
-        let service = self.bridge_service.get()?;
-        let entries = vec![
-            Entry {
-                key: "PACKAGE_NAME".to_string(),
-                value: Value::StringValue(package_name.to_string()),
-            },
-            Entry {
-                key: "CLASS_NAME".to_string(),
-                value: Value::StringValue(class_name.to_string()),
-            },
-            Entry {
-                key: "CALLING_PACKAGE_NAME".to_string(),
-                value: Value::StringValue(calling_package_name.to_string()),
-            },
-        ];
+        let (payload_id, payload) = DynamicInstrumentationPayload::DisabledLauncherActivity {
+            package_name: package_name.to_string(),
+            class_name: class_name.to_string(),
+            calling_package_name: calling_package_name.to_string(),
+        }
+        .into_wire_format();
 
+        let service = self.bridge_service.get()?;
         service.enqueueEvent(
             &Event {
                 uid: service.getUidForPackage(package_name)?,
                 timestampMs: get_current_timestamp_millis(),
-                payloadId: DynamicInstrumentationPayloadIds::DisabledLauncherActivity as i32,
-                payload: entries,
+                payloadId: payload_id,
+                payload,
             },
             false,
         )?;
@@ -163,7 +166,7 @@ pub struct BindServiceLockedHandler<A, B, D> {
     device_properties: D,
 }
 
-// SAFETY: `BindServiceLocked` is a struct defined in the given `MAP_PATH`, and is guaranteed to match the
+// SAFETY: `BindServiceLocked` is a struct defined in the given `MAP.path()`, and is guaranteed to match the
 // layout of the corresponding C struct.
 unsafe impl<A, B, D> Handler for BindServiceLockedHandler<A, B, D>
 where
@@ -171,20 +174,23 @@ where
     B: UprobeStatsBridgeService,
     D: DeviceProperties,
 {
-    const MAP_PATH: &'static str =
-        "/sys/fs/bpf/uprobestats/map_DisruptiveApp_BindServiceLocked_output_buf";
-    const PROG_PATH: Option<&'static str> =
-        Some("/sys/fs/bpf/uprobestats/prog_DisruptiveApp_uprobe_bind_service_locked");
+    const MAP: BpfMap = BpfMap::DisruptiveAppBindServiceLockedOutputBuf;
+    const PROG: Option<BpfProgram> = Some(BpfProgram::DisruptiveAppBindServiceLocked);
     type T = BindServiceLocked;
     fn on_item(&mut self, _task: &ResolvedTask, data: &BindServiceLocked) -> Result<()> {
         if data.error_code < 0 {
-            return Err(UprobeStatsError::BpfProgramError(data.error_code).into());
+            return Err(UprobeStatsErrorKind::BpfProgramError(data.error_code).into());
         }
-        let calling_package = bytes_as_str(&data.calling_package)?;
-        let intent_package = bytes_as_str(&data.intent_package)?;
-        let intent_action = bytes_as_str(&data.intent_action)?;
-        let intent_component_name_package = bytes_as_str(&data.intent_component_name_package)?;
-        let intent_component_name_class = bytes_as_str(&data.intent_component_name_class)?;
+        let calling_cow = java_string_bytes_as_string(&data.calling_package)?;
+        let calling_package = calling_cow.as_ref();
+        let intent_pkg_cow = java_string_bytes_as_string(&data.intent_package)?;
+        let intent_package = intent_pkg_cow.as_ref();
+        let intent_action_cow = java_string_bytes_as_string(&data.intent_action)?;
+        let intent_action = intent_action_cow.as_ref();
+        let intent_comp_pkg_cow = java_string_bytes_as_string(&data.intent_component_name_package)?;
+        let intent_component_name_package = intent_comp_pkg_cow.as_ref();
+        let intent_comp_cls_cow = java_string_bytes_as_string(&data.intent_component_name_class)?;
+        let intent_component_name_class = intent_comp_cls_cow.as_ref();
         let flags = data.bind_flags;
         let has_bal_flag = (data.bind_flags & BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS) != 0;
         debug!(
@@ -197,7 +203,7 @@ where
             && intent_component_name_package.is_empty()
             && intent_component_name_class.is_empty()
         {
-            return Err(UprobeStatsError::BpfDataInvalid(1).into());
+            return Err(UprobeStatsErrorKind::BpfDataInvalid(1).into());
         }
 
         if !has_bal_flag {
@@ -248,7 +254,7 @@ where
                 intent_action: intent_action.to_string(),
                 intent_component_name_package: intent_component_name_package.to_string(),
                 intent_component_name_class: intent_component_name_class.to_string(),
-            })?;
+            });
         }
 
         let binder_package = calling_package;
@@ -263,7 +269,7 @@ where
             self.writer.write(CodegenAtom::BindServiceLockedWithBalFlagsUidsReported {
                 binder_uid,
                 bindee_uid,
-            })?;
+            });
         }
 
         Ok(())
@@ -277,37 +283,23 @@ where
         intent_component_name_class: &str,
         calling_package: &str,
     ) -> Result<()> {
-        let service = self.bridge_service.get()?;
-        let entries = vec![
-            Entry {
-                key: "CALLING_PACKAGE".to_string(),
-                value: Value::StringValue(calling_package.to_string()),
-            },
-            Entry {
-                key: "INTENT_PACKAGE".to_string(),
-                value: Value::StringValue(intent_package.to_string()),
-            },
-            Entry {
-                key: "INTENT_ACTION".to_string(),
-                value: Value::StringValue(intent_action.to_string()),
-            },
-            Entry {
-                key: "INTENT_COMPONENT_NAME_PACKAGE".to_string(),
-                value: Value::StringValue(intent_component_name_package.to_string()),
-            },
-            Entry {
-                key: "INTENT_COMPONENT_NAME_CLASS".to_string(),
-                value: Value::StringValue(intent_component_name_class.to_string()),
-            },
-        ];
+        let (payload_id, payload) =
+            DynamicInstrumentationPayload::BindAllowBackgroundActivityStarts {
+                calling_package: calling_package.to_string(),
+                intent_package: intent_package.to_string(),
+                intent_action: intent_action.to_string(),
+                intent_component_name_package: intent_component_name_package.to_string(),
+                intent_component_name_class: intent_component_name_class.to_string(),
+            }
+            .into_wire_format();
 
+        let service = self.bridge_service.get()?;
         service.enqueueEvent(
             &Event {
                 uid: 0,
                 timestampMs: get_current_timestamp_millis(),
-                payloadId: DynamicInstrumentationPayloadIds::BindAllowBackgroundActivityStarts
-                    as i32,
-                payload: entries,
+                payloadId: payload_id,
+                payload,
             },
             false,
         )?;
@@ -321,18 +313,21 @@ mod test {
     use super::*;
     use crate::{
         atom::{test::TestAtomWriter, CodegenAtom},
+        bpf_handler::dynamic_instrumentation_payload::DynamicInstrumentationPayloadId,
         bridge_service::test::TestUprobeStatsBridgeService,
         config_resolver::{ResolvedProcess, ResolvedTask},
         device_properties::test::TestDeviceProperties,
     };
     use anyhow::Result;
+    use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::Value::Value;
+    use libc::c_char;
     use mockall::predicate::*;
     use std::collections::HashSet;
     use std::ffi::c_long;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use uprobestats_bridge_service_aidl::aidl::com::android::uprobestats::IUprobeStatsBridgeService::MockIUprobeStatsBridgeService;
-    use zerocopy::FromBytes;
+    use uprobestats_bpf_structs::JavaStringBytes;
 
     fn setup_component_handler(
         mock_bridge: MockIUprobeStatsBridgeService,
@@ -357,7 +352,7 @@ mod test {
             duration: Duration::from_secs(0),
             resolved_process: ResolvedProcess { pid: 0, uid: 0, name: "".to_string() },
             resolved_probes: vec![],
-            bpf_map_paths: HashSet::new(),
+            bpf_maps: HashSet::new(),
             statsd_logging_config: None,
         };
         (handler, task)
@@ -386,17 +381,26 @@ mod test {
             duration: Duration::from_secs(0),
             resolved_process: ResolvedProcess { pid: 0, uid: 0, name: "".to_string() },
             resolved_probes: vec![],
-            bpf_map_paths: HashSet::new(),
+            bpf_maps: HashSet::new(),
             statsd_logging_config: None,
         };
         (handler, task)
     }
 
-    fn c_str_arr<const N: usize>(s: &str) -> [libc::c_char; N] {
-        let mut arr = [0; N];
-        let bytes: &[libc::c_char] = FromBytes::ref_from_bytes(s.as_bytes()).unwrap();
-        arr[..bytes.len()].copy_from_slice(bytes);
-        arr
+    fn create_jsb(s: &str) -> JavaStringBytes {
+        let mut data = [0; 128];
+        let bytes = s.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if i < 128 {
+                data[i] = b as c_char;
+            }
+        }
+        JavaStringBytes {
+            encoding: 0,
+            length_bytes: bytes.len() as u32,
+            original_char_count: bytes.len() as u32,
+            data,
+        }
     }
 
     fn create_component_enabled_setting(
@@ -407,10 +411,10 @@ mod test {
     ) -> ComponentEnabledSetting {
         ComponentEnabledSetting {
             error_code: 0,
-            package_name: c_str_arr(package_name),
-            class_name: c_str_arr(class_name),
+            package_name: create_jsb(package_name),
+            class_name: create_jsb(class_name),
             new_state,
-            calling_package_name: c_str_arr(calling_package_name),
+            calling_package_name: create_jsb(calling_package_name),
         }
     }
 
@@ -586,12 +590,12 @@ mod test {
     ) -> BindServiceLocked {
         BindServiceLocked {
             error_code: 0,
-            intent_package: c_str_arr(intent_package),
-            intent_component_name_package: c_str_arr(intent_component_name_package),
-            calling_package: c_str_arr(calling_package),
+            intent_package: create_jsb(intent_package),
+            intent_component_name_package: create_jsb(intent_component_name_package),
+            calling_package: create_jsb(calling_package),
             bind_flags,
-            intent_action: c_str_arr(intent_action.unwrap_or("")),
-            intent_component_name_class: c_str_arr(intent_component_name_class.unwrap_or("")),
+            intent_action: create_jsb(intent_action.unwrap_or("")),
+            intent_component_name_class: create_jsb(intent_component_name_class.unwrap_or("")),
         }
     }
 
@@ -612,7 +616,7 @@ mod test {
                     return false;
                 }
                 if event.payloadId
-                    != DynamicInstrumentationPayloadIds::DisabledLauncherActivity as i32
+                    != DynamicInstrumentationPayloadId::DisabledLauncherActivity as i32
                 {
                     return false;
                 }
@@ -655,7 +659,7 @@ mod test {
                     return false;
                 }
                 if event.payloadId
-                    != DynamicInstrumentationPayloadIds::BindAllowBackgroundActivityStarts as i32
+                    != DynamicInstrumentationPayloadId::BindAllowBackgroundActivityStarts as i32
                 {
                     return false;
                 }
@@ -813,8 +817,8 @@ mod test {
             create_component_enabled_setting("", "cls", COMPONENT_ENABLED_STATE_DISABLED, "caller");
         let result = handler.on_item(&task, &data);
         assert!(matches!(
-            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsError>()),
-            Some(UprobeStatsError::BpfDataInvalid(_))
+            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsErrorKind>()),
+            Some(UprobeStatsErrorKind::BpfDataInvalid(_))
         ));
 
         // empty class_name
@@ -822,8 +826,8 @@ mod test {
             create_component_enabled_setting("pkg", "", COMPONENT_ENABLED_STATE_DISABLED, "caller");
         let result = handler.on_item(&task, &data);
         assert!(matches!(
-            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsError>()),
-            Some(UprobeStatsError::BpfDataInvalid(_))
+            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsErrorKind>()),
+            Some(UprobeStatsErrorKind::BpfDataInvalid(_))
         ));
 
         // empty calling_package_name is allowed
@@ -913,8 +917,8 @@ mod test {
         };
         let result = handler.on_item(&task, &data);
         assert!(matches!(
-            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsError>()),
-            Some(UprobeStatsError::BpfProgramError(-1))
+            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsErrorKind>()),
+            Some(UprobeStatsErrorKind::BpfProgramError(-1))
         ));
         assert!(handler.writer.written.is_empty());
         Ok(())
@@ -937,8 +941,8 @@ mod test {
         };
         let result = handler.on_item(&task, &data);
         assert!(matches!(
-            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsError>()),
-            Some(UprobeStatsError::BpfProgramError(-1))
+            result.as_ref().err().and_then(|e| e.downcast_ref::<UprobeStatsErrorKind>()),
+            Some(UprobeStatsErrorKind::BpfProgramError(-1))
         ));
         assert!(handler.writer.written.is_empty());
         Ok(())

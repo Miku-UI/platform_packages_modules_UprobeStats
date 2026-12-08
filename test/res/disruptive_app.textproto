@@ -25,6 +25,8 @@ tasks {
             "java.lang.String",
             "android.app.IApplicationThread",
             "java.lang.String",
+            "int",
+            "int",
             "int"
         ],
     }
@@ -33,5 +35,5 @@ tasks {
         "map_DisruptiveApp_BindServiceLocked_output_buf"
     ]
     target_process_name: "system_server"
-    duration_seconds: 5
+    duration_seconds: 30
 }

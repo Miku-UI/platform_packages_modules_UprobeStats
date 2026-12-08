@@ -16,6 +16,7 @@
 package android.service.uprobestats;
 
 import android.annotation.FlaggedApi;
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.SystemApi;
 import android.annotation.SystemService;
@@ -36,8 +37,6 @@ import java.util.Objects;
 
 /**
  * Utility class to sende dynamic instrumentation events.
- *
- * @hide
  */
 @SystemApi
 @FlaggedApi(Flags.FLAG_DYNAMIC_INSTRUMENTATION_EVENT_SERVICE)
@@ -46,13 +45,12 @@ public class DynamicInstrumentationEventSender {
     private static final String TAG = DynamicInstrumentationEventSender.class.getSimpleName();
     private final IUprobeStatsBridgeService mService;
 
-    /** @hide */
+    @Hide
     public DynamicInstrumentationEventSender(
             @NonNull Context context, @NonNull IUprobeStatsBridgeService service) {
         mService = Objects.requireNonNull(service);
     }
 
-    @TestApi
     public boolean enableTestMode(@NonNull ComponentName component) {
         try {
             return mService.enableTestMode(component.getPackageName(), component.getClassName());
@@ -62,7 +60,6 @@ public class DynamicInstrumentationEventSender {
         return false;
     }
 
-    @TestApi
     public boolean disableTestMode() {
         try {
             return mService.disableTestMode();
@@ -72,7 +69,6 @@ public class DynamicInstrumentationEventSender {
         return false;
     }
 
-    @TestApi
     public boolean waitQueueFlushed() {
         try {
             return mService.waitQueueFlushed();
@@ -91,7 +87,6 @@ public class DynamicInstrumentationEventSender {
      * @param diEvent the event to be send.
      * @param flush if <code>true</code> this event (and all previously queued events) should be
      *     sent immediately.
-     * @hide
      */
     @SystemApi
     @FlaggedApi(Flags.FLAG_DYNAMIC_INSTRUMENTATION_EVENT_SERVICE)

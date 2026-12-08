@@ -7,18 +7,16 @@
             "name": "uprobestats-test"
         },
         {
-            "name": "uprobestats-art-test"
-        },
-        {
             "name": "uprobestats-core-test"
         },
         {
-            "name": "CtsPerfAtomHostTestCases",
-            "options": [
-                {
-                    "include-filter": "android.cts.statsdatom.perf.UprobeStatsTest"
-                }
-            ]
+            "name": "uprobestats_bpf_headers_test_arm64"
+        },
+        {
+            "name": "uprobestats_bpf_headers_test_x86"
+        },
+        {
+            "name": "uprobestats_bpf_smoke_test"
         }
     ],
     "uprobestats-mainline-presubmit": [
@@ -29,18 +27,16 @@
             "name": "uprobestats-test"
         },
         {
-            "name": "uprobestats-art-test"
-        },
-        {
             "name": "uprobestats-core-test"
         },
         {
-            "name": "CtsPerfAtomHostTestCases",
-            "options": [
-                {
-                    "include-filter": "android.cts.statsdatom.perf.UprobeStatsTest"
-                }
-            ]
+            "name": "uprobestats_bpf_headers_test_arm64"
+        },
+        {
+            "name": "uprobestats_bpf_headers_test_x86"
+        },
+        {
+            "name": "uprobestats_bpf_smoke_test"
         }
     ]
 }
